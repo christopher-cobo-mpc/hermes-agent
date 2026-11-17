@@ -13,7 +13,9 @@ from hermes_cli.kanban_db_connect import connect
 
 @pytest.fixture
 def github(tmp_path, monkeypatch):
-    state = {"conclusion": "success", "head": "a" * 40, "reads": 0, "requests": []}
+    command_log = tmp_path / "gh-commands.jsonl"
+    state = {"conclusion": "success", "head": "a" * 40, "reads": 0, "requests": [],
+             "command_log": command_log}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -60,12 +62,15 @@ def github(tmp_path, monkeypatch):
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
+    gh.write_text(f"#!{sys.executable}\nimport json,sys,urllib.request\n"
+                  f"with open({str(command_log)!r}, 'a', encoding='utf-8') as log:\n"
+                  "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
                   "print(urllib.request.urlopen(u).read().decode())\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "home"))
     kb.init_db()
     try:
         yield state
@@ -107,6 +112,42 @@ def test_pr_completion_requires_current_required_evidence(github):
         local = kb.create_task(conn, title="local", completion_contract="local-only")
         assert kb.complete_task(conn, local, summary="https://github.com/acme/repo/pull/7 is background context")
         assert len(github["requests"]) == before
+
+
+@pytest.mark.platforms("linux")
+def test_edith_exact_pr_acceptance_reads_installed_profile_from_task_overlay(github, tmp_path, monkeypatch):
+    """A task-scoped HERMES_HOME must not hide the installed Edith profile used for gh reads."""
+    install_root = tmp_path / "home"
+    edith_home = install_root / "profiles" / "edith"
+    edith_home.mkdir(parents=True)
+    (edith_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
+
+    task_overlay = tmp_path / "task-overlay"
+    task_overlay.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(task_overlay))
+
+    exact_pr = "https://github.com/acme/repo/pull/7"
+    with connect() as conn:
+        tid = kb.create_task(conn, title="Edith exact PR", completion_contract=exact_pr,
+                             assignee="edith")
+        ok = kb.complete_task(conn, tid, result="done", metadata={"published_pr": exact_pr})
+        receipt = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
+
+    assert receipt["classification"] == "success"
+    assert ok
+    assert github["requests"] == [
+        "/graphql",
+        "/repos/acme/repo/rules/branches/main?per_page=100",
+        "/repos/acme/repo/commits/" + "a" * 40 + "/check-runs?per_page=100&filter=latest",
+        "/repos/acme/repo/commits/" + "a" * 40 + "/statuses?per_page=100",
+        "/repos/acme/repo/pulls/7",
+    ]
+    commands = [json.loads(line) for line in github["command_log"].read_text(encoding="utf-8").splitlines()]
+    assert all(command[0] == "api" for command in commands)
+    assert all("--method" not in command and "-X" not in command for command in commands)
+    assert all("mutation" not in arg.lower() for command in commands for arg in command)
+    assert all("-f" not in command for command in commands[1:])
 
 
 @pytest.mark.platforms("linux")
