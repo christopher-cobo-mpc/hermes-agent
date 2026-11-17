@@ -123,14 +123,25 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
 
 def _assignee_profile_home(assignee: str | None) -> str | None:
     """Home whose ``gh`` login must read the contract repo — the assignee's, resolved
-    exactly as the dispatcher resolves the worker's home — or None (unassigned) so the
-    ambient login is used. An assigned card whose profile cannot be resolved is an
-    identity failure (``auth``), never a silent fall-through to the ambient login."""
+    from the board's installed Hermes home rather than a worker's task overlay — or
+    None (unassigned) so the ambient login is used. An assigned card whose profile
+    cannot be resolved is an identity failure (``auth``), never a silent fall-through
+    to the ambient login."""
     if not assignee:
         return None
-    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    from hermes_constants import named_profile_is_live
+    from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
     try:
-        return resolve_profile_env(normalize_profile_name(assignee))
+        canon = normalize_profile_name(assignee)
+        validate_profile_name(canon)
+        root = kanban_home()
+        if canon == "default":
+            return str(root)
+        profile_home = root / "profiles" / canon
+        if not named_profile_is_live(profile_home):
+            raise FileNotFoundError
+        return str(profile_home)
     except (FileNotFoundError, ValueError):
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
 
