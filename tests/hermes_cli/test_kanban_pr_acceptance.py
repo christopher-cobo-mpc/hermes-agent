@@ -14,8 +14,9 @@ from hermes_cli.kanban_db_connect import connect
 @pytest.fixture
 def github(tmp_path, monkeypatch):
     command_log = tmp_path / "gh-commands.jsonl"
+    env_log = tmp_path / "gh-env.jsonl"
     state = {"conclusion": "success", "head": "a" * 40, "reads": 0, "requests": [],
-             "command_log": command_log}
+             "command_log": command_log, "env_log": env_log}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -62,9 +63,11 @@ def github(tmp_path, monkeypatch):
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    gh.write_text(f"#!{sys.executable}\nimport json,sys,urllib.request\n"
+    gh.write_text(f"#!{sys.executable}\nimport json,os,sys,urllib.request\n"
                   f"with open({str(command_log)!r}, 'a', encoding='utf-8') as log:\n"
                   "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                  f"with open({str(env_log)!r}, 'a', encoding='utf-8') as log:\n"
+                  "    log.write(json.dumps({'GH_CONFIG_DIR': os.environ.get('GH_CONFIG_DIR')}) + '\\n')\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
                   "print(urllib.request.urlopen(u).read().decode())\n")
     gh.chmod(0o755)
@@ -114,17 +117,25 @@ def test_pr_completion_requires_current_required_evidence(github):
         assert len(github["requests"]) == before
 
 
-@pytest.mark.platforms("linux")
+@pytest.mark.platforms("posix")
 def test_edith_exact_pr_acceptance_reads_installed_profile_from_task_overlay(github, tmp_path, monkeypatch):
     """A task-scoped HERMES_HOME must not hide the installed Edith profile used for gh reads."""
     install_root = tmp_path / "home"
     edith_home = install_root / "profiles" / "edith"
     edith_home.mkdir(parents=True)
     (edith_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
+    edith_gh = tmp_path / "edith-gh-config"
+    (edith_home / ".env").write_text(f"GH_CONFIG_DIR={edith_gh}\n", encoding="utf-8")
 
     task_overlay = tmp_path / "task-overlay"
     task_overlay.mkdir()
+    owner_lock = edith_home / "gateway.lock"
+    owner_lock.write_text("{}\n", encoding="utf-8")
+    owner_lock.chmod(0o600)
+    (task_overlay / "gateway.lock").symlink_to(owner_lock)
     monkeypatch.setenv("HERMES_HOME", str(task_overlay))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "ambient-gh-config"))
 
     exact_pr = "https://github.com/acme/repo/pull/7"
     with connect() as conn:
@@ -144,10 +155,88 @@ def test_edith_exact_pr_acceptance_reads_installed_profile_from_task_overlay(git
         "/repos/acme/repo/pulls/7",
     ]
     commands = [json.loads(line) for line in github["command_log"].read_text(encoding="utf-8").splitlines()]
+    child_envs = [json.loads(line) for line in github["env_log"].read_text(encoding="utf-8").splitlines()]
     assert all(command[0] == "api" for command in commands)
     assert all("--method" not in command and "-X" not in command for command in commands)
     assert all("mutation" not in arg.lower() for command in commands for arg in command)
     assert all("-f" not in command for command in commands[1:])
+    assert child_envs and all(env["GH_CONFIG_DIR"] == str(edith_gh) for env in child_envs)
+
+
+def test_assignee_profile_resolution_rejects_tombstones_and_markerless_folders(tmp_path, monkeypatch):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    root = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    exact_pr = "https://github.com/acme/repo/pull/7"
+
+    tombstoned = root / "profiles" / "edith"
+    tombstoned.mkdir(parents=True)
+    (tombstoned / "profile.yaml").write_text("{}\n", encoding="utf-8")
+    deleted = root / "profiles" / ".deleted"
+    deleted.mkdir()
+    (deleted / "edith").write_text("deleted\n", encoding="utf-8")
+    markerless = root / "profiles" / "forge"
+    markerless.mkdir()
+
+    assert collect_acceptance(exact_pr, exact_pr, assignee="edith")["classification"] == "auth"
+    assert collect_acceptance(exact_pr, exact_pr, assignee="forge")["classification"] == "auth"
+
+
+@pytest.mark.platforms("posix")
+def test_profile_resolution_uses_overlay_owner_then_default_root(tmp_path, monkeypatch):
+    from hermes_cli.kanban_pr_acceptance import _assignee_profile_home
+
+    root = tmp_path / "home"
+    edith_home = root / "profiles" / "edith"
+    edith_home.mkdir(parents=True)
+    (edith_home / "profile.yaml").write_text("{}\n", encoding="utf-8")
+    owner_lock = edith_home / "gateway.lock"
+    owner_lock.write_text("{}\n", encoding="utf-8")
+    owner_lock.chmod(0o600)
+    overlay = tmp_path / "task-overlay"
+    overlay.mkdir(mode=0o700)
+    (overlay / "gateway.lock").symlink_to(owner_lock)
+
+    monkeypatch.setenv("HERMES_HOME", str(overlay))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+
+    assert _assignee_profile_home("edith") == str(edith_home)
+    assert _assignee_profile_home("default") == str(root)
+
+
+def test_profile_resolution_falls_back_from_separate_board_home(tmp_path, monkeypatch):
+    from hermes_cli.kanban_pr_acceptance import _assignee_profile_home
+
+    root = tmp_path / "home"
+    board_home = tmp_path / "board"
+    board_home.mkdir()
+    root_profile = root / "profiles" / "edith"
+    root_profile.mkdir(parents=True)
+    (root_profile / "profile.yaml").write_text("{}\n", encoding="utf-8")
+    board_profile = board_home / "profiles" / "forge"
+    board_profile.mkdir(parents=True)
+    (board_profile / "profile.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(board_home))
+
+    assert _assignee_profile_home("forge") == str(board_profile)
+    assert _assignee_profile_home("edith") == str(root_profile)
+    assert _assignee_profile_home("default") == str(root)
+
+
+def test_bad_kanban_home_tilde_returns_receipt(tmp_path, monkeypatch):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", "~hermes-user-that-does-not-exist/board")
+    exact_pr = "https://github.com/acme/repo/pull/7"
+
+    receipt = collect_acceptance(exact_pr, exact_pr, assignee="edith")
+
+    assert receipt["classification"] in {"auth", "infra"}
 
 
 @pytest.mark.platforms("linux")
