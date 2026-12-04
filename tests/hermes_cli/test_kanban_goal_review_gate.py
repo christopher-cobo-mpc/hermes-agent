@@ -13,11 +13,11 @@ _CIRCULAR_REQUIREMENT = "Reviewer Karen posts PASS on this same card."
 _READY_SUMMARY = "Implemented the parser and ran the focused tests: 12 passed."
 
 
-def _task():
+def _task(body=None):
     return SimpleNamespace(
         id="t_circular",
         title="Implement parser",
-        body=(
+        body=body or (
             "Implement the parser and verify it with focused tests.\n"
             f"Final acceptance: {_CIRCULAR_REQUIREMENT}"
         ),
@@ -25,10 +25,10 @@ def _task():
     )
 
 
-def _patch_cli(monkeypatch, *, judge):
+def _patch_cli(monkeypatch, *, judge, body=None):
     from hermes_cli import kanban
 
-    task = _task()
+    task = _task(body)
     review_calls: list[dict] = []
     complete_calls: list[dict] = []
 
@@ -159,3 +159,32 @@ def test_cli_completion_keeps_full_final_acceptance_contract(monkeypatch):
         f"Implement parser\n\nImplement the parser and verify it with focused tests.\n"
         f"Final acceptance: {_CIRCULAR_REQUIREMENT}"
     ]
+
+
+_MIXED_CASES = [
+    ("Done when: export CSV and reviewer posts PASS.", "export CSV", "reviewer posts PASS"),
+    ("Build reviewer assignment validation and test it.", "reviewer assignment validation", None),
+    ("Implement CSV export and test it. Reviewer posts PASS.", "CSV export", "Reviewer posts PASS"),
+    ("Add the release notes generator, then deploy to production.", "release notes generator", "deploy to production"),
+]
+
+
+@pytest.mark.parametrize(("body", "must_keep", "must_drop"), _MIXED_CASES)
+def test_cli_mixed_clauses_keep_implementation_drop_future_gate(
+    monkeypatch, body, must_keep, must_drop
+):
+    judge_goals: list[str] = []
+
+    def judge(*, goal, **_kwargs):
+        judge_goals.append(goal)
+        return "done", "ready", False, None, False
+
+    kanban, review_calls, _ = _patch_cli(monkeypatch, judge=judge, body=body)
+    assert kanban._cmd_request_review(_review_args(_READY_SUMMARY)) == 0
+    assert len(review_calls) == 1
+    assert len(judge_goals) == 1
+    goal = judge_goals[0]
+    assert must_keep in goal.split("Judge only whether")[0]
+    if must_drop:
+        assert must_drop not in goal.split("Judge only whether")[0]
+    assert "self-verification" in goal.lower()

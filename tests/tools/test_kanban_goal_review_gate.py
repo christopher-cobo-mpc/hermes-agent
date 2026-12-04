@@ -13,13 +13,13 @@ _CIRCULAR_REQUIREMENT = "Reviewer Karen posts PASS on this same card."
 _READY_SUMMARY = "Implemented the parser and ran the focused tests: 12 passed."
 
 
-def _run_request_review(monkeypatch, summary: str):
+def _run_request_review(monkeypatch, summary: str, body: str | None = None):
     from tools import kanban_tools as kt
 
     task = SimpleNamespace(
         id="t_circular",
         title="Implement parser",
-        body=(
+        body=body or (
             "Implement the parser and verify it with focused tests.\n"
             f"Final acceptance: {_CIRCULAR_REQUIREMENT}"
         ),
@@ -106,3 +106,27 @@ def test_review_handoff_still_rejects_missing_maker_evidence(
     _assert_review_stage_goal(judge_goals[0])
     assert expected_reason in payload["error"]
     assert transition_calls == []
+
+
+_MIXED_CASES = [
+    ("Done when: export CSV and reviewer posts PASS.", "export CSV", "reviewer posts PASS"),
+    ("Build reviewer assignment validation and test it.", "reviewer assignment validation", None),
+    ("Implement CSV export and test it. Reviewer posts PASS.", "CSV export", "Reviewer posts PASS"),
+    ("Add the release notes generator, then deploy to production.", "release notes generator", "deploy to production"),
+]
+
+
+@pytest.mark.parametrize(("body", "must_keep", "must_drop"), _MIXED_CASES)
+def test_tool_mixed_clauses_keep_implementation_drop_future_gate(
+    monkeypatch, body, must_keep, must_drop
+):
+    payload, transition_calls, judge_goals = _run_request_review(
+        monkeypatch, _READY_SUMMARY, body=body)
+    assert payload.get("ok") is True, payload
+    assert len(transition_calls) == 1
+    assert len(judge_goals) == 1
+    goal = judge_goals[0]
+    assert must_keep in goal.split("Judge only whether")[0]
+    if must_drop:
+        assert must_drop not in goal.split("Judge only whether")[0]
+    assert "self-verification" in goal.lower()
